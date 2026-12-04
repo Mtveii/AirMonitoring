@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import logging
 import re
@@ -9,16 +10,16 @@ from datetime import datetime, timezone
 from aiogram import Bot
 
 from config import settings
-from dispatcher import cleanup_old_state, is_seen, mark_seen, send_alert_to_users
+from dispatcher import cleanup_old_state, send_alert_to_users, send_proximity_alert_to_users
 from sources import ThreatEvent, fetch_all
 
 logger = logging.getLogger(__name__)
 
 _TS = re.compile(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})")
 _HEADERS = {
-    1: "🚨 <b>ТРИВОГА В ОБЛАСТІ</b>",
-    2: "🟡 <b>ОПЕРАТИВНИЙ ВЕКТОР ЗАГРОЗИ</b>",
-    3: "🔴 <b>ПРЯМА ЗАГРОЗА / БАЛІСТИКА</b>",
+    1: "ℹ️ <b>НЕПІДТВЕРДЖЕНЕ ПОВІДОМЛЕННЯ</b>",
+    2: "🟡 <b>ТРИВОГА В ОБЛАСТІ ЗА ДАНИМИ ДЖЕРЕЛ</b>",
+    3: "⚠️ <b>ТЕРМІНОВЕ ПОВІДОМЛЕННЯ — НЕ ПІДТВЕРДЖЕНО</b>",
 }
 
 
@@ -30,6 +31,11 @@ def group_events(events: Iterable[ThreatEvent]) -> dict[tuple[str, int], list[Th
 
 
 def episode_bucket(events: list[ThreatEvent]) -> str:
+    if events and all(event.episode.startswith("tg:") for event in events):
+        episodes = "\n".join(sorted(event.episode for event in events))
+        digest = hashlib.sha256(episodes.encode("utf-8")).hexdigest()[:24]
+        return f"tg:{digest}"
+
     stamps: list[tuple[int, int, int, int, int]] = []
     for event in events:
         match = _TS.search(event.episode)
@@ -49,49 +55,84 @@ def format_message(oblast: str, level: int, events: list[ThreatEvent]) -> str:
         _HEADERS[level],
         "",
         f"📍 Регіон: <b>{html.escape(oblast)}</b>",
+        f"🕒 Повідомлення сформовано: {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}",
         f"📡 Джерела: {html.escape(', '.join(sources))}",
     ]
     if details:
         lines.append("ℹ️ " + html.escape("; ".join(details)))
-    lines.extend(["", "⚠️ Перевіряйте офіційний застосунок «Повітряна тривога»."])
+    lines.extend(
+        [
+            "",
+            "⚠️ Це додаткове повідомлення з відкритих джерел; можливі затримки та помилки.",
+            "Бот не надсилає повідомлень про відбій.",
+            "Перевіряйте офіційний застосунок «Повітряна тривога».",
+        ]
+    )
     return "\n".join(lines)
 
 
 async def process_events(bot: Bot, events: list[ThreatEvent]) -> int:
     sent = 0
     for (oblast, level), group in group_events(events).items():
-        key = f"group:{oblast}:{level}:{episode_bucket(group)}"
-        if await is_seen(key):
+        if level not in _HEADERS:
+            logger.warning("Unsupported alert level %s for %s; skipping", level, oblast)
             continue
+        key = f"group:{oblast}:{level}:{episode_bucket(group)}"
         text = format_message(oblast, level, group)
-        sent += await send_alert_to_users(
+        delivered = await send_alert_to_users(
             bot,
             oblast,
             text,
             min_level=level,
             alert_key=key,
-            fingerprint=f"{oblast}|{level}",
+            fingerprint=f"{oblast}|{level}|{episode_bucket(group)}",
         )
-        await mark_seen(key)
+        sent += delivered
+    for event in events:
+        sent += await send_proximity_alert_to_users(bot, event)
     return sent
+
+
+async def collect_queued_events(
+    queue: asyncio.Queue[ThreatEvent],
+    first_timeout: float,
+    aggregation_window: float,
+) -> list[ThreatEvent]:
+    try:
+        first = await asyncio.wait_for(queue.get(), timeout=first_timeout)
+    except TimeoutError:
+        return []
+
+    events = [first]
+    deadline = asyncio.get_running_loop().time() + max(0, aggregation_window)
+    while True:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return events
+        try:
+            events.append(await asyncio.wait_for(queue.get(), timeout=remaining))
+        except TimeoutError:
+            return events
 
 
 async def alerts_api_poller(bot: Bot, queue: asyncio.Queue[ThreatEvent]) -> None:
     cleanup_every = max(1, 3600 // settings.API_POLL_INTERVAL)
+    aggregation_window = settings.aggregation_window_seconds
+    if aggregation_window != settings.AGGREGATION_WINDOW_SECONDS:
+        logger.warning(
+            "AGGREGATION_WINDOW_SECONDS=%s exceeds the 30-second limit; capping it",
+            settings.AGGREGATION_WINDOW_SECONDS,
+        )
     polls = 0
     last_fetch = 0.0
 
     while True:
         try:
-            events: list[ThreatEvent] = []
-            try:
-                events.append(
-                    await asyncio.wait_for(queue.get(), timeout=settings.API_POLL_INTERVAL)
-                )
-                while not queue.empty():
-                    events.append(queue.get_nowait())
-            except TimeoutError:
-                pass
+            events = await collect_queued_events(
+                queue,
+                first_timeout=settings.API_POLL_INTERVAL,
+                aggregation_window=aggregation_window,
+            )
 
             now = asyncio.get_running_loop().time()
             if now - last_fetch >= settings.API_POLL_INTERVAL or not events:

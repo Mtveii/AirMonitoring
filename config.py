@@ -1,5 +1,6 @@
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -27,11 +28,11 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     AUTO_CREATE_DB: bool = False
     ALERTS_API_URL: str = "https://api.alerts.in.ua/v1/alerts/active.json"
-    API_POLL_INTERVAL: int = 30
-    AGGREGATION_WINDOW_SECONDS: int = 300
-    ALERT_COOLDOWN_SECONDS: int = 180
-    ALERT_TEXT_DEDUP_SECONDS: int = 900
-    SEEN_ALERT_TTL_DAYS: int = 7
+    API_POLL_INTERVAL: int = Field(default=30, gt=0)
+    AGGREGATION_WINDOW_SECONDS: int = Field(default=5, ge=0)
+    ALERT_COOLDOWN_SECONDS: int = Field(default=180, ge=0)
+    ALERT_TEXT_DEDUP_SECONDS: int = Field(default=900, ge=0)
+    SEEN_ALERT_TTL_DAYS: int = Field(default=7, gt=0)
     NOMINATIM_USER_AGENT: str = "AirMonitoringTrackerBot/1.0 (contact: @air_monitoring_support)"
 
     @property
@@ -45,6 +46,10 @@ class Settings(BaseSettings):
     @property
     def use_official_api(self) -> bool:
         return bool(self.ALERTS_API_TOKEN) and self.ALERTS_API_TOKEN != "not_configured"
+
+    @property
+    def aggregation_window_seconds(self) -> int:
+        return min(self.AGGREGATION_WINDOW_SECONDS, 30)
 
 
 @lru_cache(maxsize=1)

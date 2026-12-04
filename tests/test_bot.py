@@ -1,7 +1,8 @@
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import bot as bot_module
-from database import User
+from database import User, as_utc
 
 
 class FakeMessage:
@@ -119,6 +120,74 @@ async def test_invalid_level_is_rejected(with_db, monkeypatch) -> None:
     assert callback.answered[0][0] == "Невірний формат запиту"
 
 
+async def test_all_levels_are_available_without_location() -> None:
+    markup = bot_module.get_levels_keyboard()
+    callbacks = [
+        button.callback_data
+        for row in markup.inline_keyboard
+        for button in row
+        if button.callback_data and button.callback_data.startswith("level_")
+    ]
+
+    assert callbacks == ["level_1", "level_2", "level_3", "level_4", "level_5"]
+
+
+async def test_levels_four_and_five_can_be_selected_without_location(with_db, monkeypatch) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    async with with_db() as session, session.begin():
+        session.add(User(chat_id=74, oblast="Київська область"))
+
+    for level in (4, 5):
+        message = FakeMessage(74)
+        callback = FakeCallback(f"level_{level}", message)
+
+        await bot_module.handle_level_selection(callback)
+
+        async with with_db() as session:
+            user = await session.get(User, 74)
+            assert user.alert_level == level
+        assert callback.answered[-1][0] == "Збережено"
+
+
+async def test_proximity_enable_requires_consent_and_no_point_is_stored(
+    with_db, monkeypatch
+) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    async with with_db() as session, session.begin():
+        session.add(User(chat_id=50, oblast="Київська область"))
+    message = FakeMessage(50)
+    callback = FakeCallback("proximity_enable", message)
+
+    await bot_module.cb_proximity_enable(callback)
+
+    async with with_db() as session:
+        user = await session.get(User, 50)
+        assert user.proximity_enabled is True
+        assert user.latitude is None
+        assert user.longitude is None
+    assert callback.answered[0][0] == "Згоду збережено"
+    assert "Надішліть звичайну геолокацію" in message.answers[0][0]
+
+
+async def test_status_command_marks_sources_without_successful_response(monkeypatch) -> None:
+    monkeypatch.setattr(bot_module, "get_source_health", lambda: {"Ubilling": None})
+    message = FakeMessage(52)
+
+    await bot_module.cmd_status(message)
+
+    assert "Ubilling: ще не отримано" in message.answers[0][0]
+    assert "не підтвердження точності" in message.answers[0][0]
+
+
+async def test_legacy_level_settings_show_migration_warning() -> None:
+    user = User(chat_id=51, oblast="Київська область", alert_level=5)
+
+    text = bot_module._settings_text(user)
+
+    assert "окремої згоди та актуальної точки" in text
+    assert "залишається фільтром" in text
+
+
 async def test_settings_shows_current_values(with_db, monkeypatch) -> None:
     monkeypatch.setattr(bot_module, "Message", FakeMessage)
     async with with_db() as session, session.begin():
@@ -129,7 +198,7 @@ async def test_settings_shows_current_values(with_db, monkeypatch) -> None:
 
     assert "Київська область" in message.answers[0][0]
     markup = message.answers[0][1]["reply_markup"]
-    assert any(button.callback_data == "stop_ask" for button in markup.inline_keyboard[2])
+    assert any(button.callback_data == "stop_ask" for button in markup.inline_keyboard[3])
 
 
 async def test_stop_requires_confirmation(with_db, monkeypatch) -> None:
@@ -148,3 +217,89 @@ async def test_stop_requires_confirmation(with_db, monkeypatch) -> None:
     await bot_module.cb_stop_confirm(FakeCallback("stop_confirm", message))
     async with with_db() as session:
         assert await session.get(User, 17) is None
+
+
+async def test_location_is_saved_only_after_consent(with_db, monkeypatch) -> None:
+    async def geocode(lat: float, lon: float) -> tuple[str, str]:
+        return "Київська область", "Київ"
+
+    monkeypatch.setattr(bot_module, "reverse_geocode", geocode)
+    async with with_db() as session, session.begin():
+        session.add(User(chat_id=70, oblast="Київська область", proximity_enabled=True))
+    message = FakeMessage(
+        70,
+        SimpleNamespace(latitude=50.45, longitude=30.52, horizontal_accuracy=25.0),
+    )
+
+    await bot_module.handle_location(message)
+
+    async with with_db() as session:
+        user = await session.get(User, 70)
+        assert (user.latitude, user.longitude) == (50.45, 30.52)
+        assert user.location_accuracy_meters == 25
+        assert user.location_live_until is None
+
+
+async def test_live_location_updates_expire(with_db) -> None:
+    async with with_db() as session, session.begin():
+        session.add(
+            User(
+                chat_id=71,
+                oblast="Київська область",
+                proximity_enabled=True,
+                latitude=50.0,
+                longitude=30.0,
+            )
+        )
+    message = FakeMessage(
+        71,
+        SimpleNamespace(latitude=50.1, longitude=30.1, horizontal_accuracy=15.0),
+    )
+    message.live_period = 3600
+    message.date = datetime.now(timezone.utc)
+
+    await bot_module.handle_live_location_update(message)
+
+    async with with_db() as session:
+        user = await session.get(User, 71)
+        assert (user.latitude, user.longitude) == (50.1, 30.1)
+        assert as_utc(user.location_live_until) == message.date + timedelta(seconds=3600)
+        assert bot_module._location_available(user)
+
+
+async def test_settings_explains_unknown_location_accuracy() -> None:
+    user = User(
+        chat_id=73,
+        oblast="Київська область",
+        alert_level=4,
+        proximity_enabled=True,
+        latitude=50.0,
+        longitude=30.0,
+    )
+
+    assert "точність невідома" in bot_module._settings_text(user)
+
+
+async def test_disabling_proximity_erases_point_but_keeps_level(with_db, monkeypatch) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    async with with_db() as session, session.begin():
+        session.add(
+            User(
+                chat_id=72,
+                oblast="Київська область",
+                alert_level=5,
+                proximity_enabled=True,
+                latitude=50.0,
+                longitude=30.0,
+            )
+        )
+    message = FakeMessage(72)
+
+    await bot_module.cb_proximity_disable(FakeCallback("proximity_disable", message))
+
+    async with with_db() as session:
+        user = await session.get(User, 72)
+        assert user.proximity_enabled is False
+        assert user.latitude is None
+        assert user.longitude is None
+        assert user.alert_level == 5

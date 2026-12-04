@@ -2,7 +2,15 @@ from contextlib import asynccontextmanager
 
 import sources
 from config import settings
-from sources import ThreatEvent, fetch_jaam, fetch_neptun, fetch_tryvoha, fetch_ubilling
+from sources import (
+    ThreatEvent,
+    fetch_jaam,
+    fetch_neptun,
+    fetch_official,
+    fetch_tryvoha,
+    fetch_ubilling,
+    get_source_health,
+)
 
 
 class FakeResponse:
@@ -48,6 +56,17 @@ async def test_ubilling_maps_active_oblast() -> None:
     assert events[0].oblast == "Київська область"
     assert events[0].source_label == "Ubilling"
     assert "20:15" in events[0].episode
+
+
+async def test_successful_source_response_updates_health(monkeypatch) -> None:
+    monkeypatch.setattr(sources, "_source_last_success", {})
+    session = FakeSession(
+        {settings.PUBLIC_ALERTS_URL: {"states": {"Київська область": {"alertnow": False}}}}
+    )
+
+    await fetch_ubilling(session)
+
+    assert get_source_health()["Ubilling"] is not None
 
 
 async def test_jaam_maps_boolean_states() -> None:
@@ -119,6 +138,28 @@ async def test_neptun_filters_unknown_regions() -> None:
     events = await fetch_neptun(session)
 
     assert [event.oblast for event in events] == ["Луганська область"]
+
+
+async def test_official_api_alert_uses_area_alert_level(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "ALERTS_API_TOKEN", "test-token")
+    session = FakeSession(
+        {
+            settings.ALERTS_API_URL: {
+                "alerts": [
+                    {
+                        "alert_type": "air_raid",
+                        "id": 123,
+                        "location_title": "Одеська область",
+                    }
+                ]
+            }
+        }
+    )
+
+    events = await fetch_official(session)
+
+    assert len(events) == 1
+    assert events[0].level == 2
 
 
 async def test_fetch_all_flattens_and_skips_failures(monkeypatch) -> None:

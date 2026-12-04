@@ -32,6 +32,8 @@ def test_normalize_oblast(raw: str | None, expected: str | None) -> None:
         ("Балістика в Івано-Франківській області", "Івано-Франківська область"),
         ("Ракети у м. Київ", "м. Київ"),
         ("кабель і напрямок", None),
+        ("Ракети в Київській області, далі рух у бік Сумської області", None),
+        ("Київ та Київська область", None),
     ],
 )
 def test_find_oblast_in_text(text: str, expected: str | None) -> None:

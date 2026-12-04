@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from aiohttp import ClientSession
 
@@ -19,6 +20,9 @@ class ThreatEvent:
     title: str
     details: str
     episode: str
+    latitude: float | None = None
+    longitude: float | None = None
+    location_accuracy_meters: float | None = None
 
     @property
     def source_label(self) -> str:
@@ -33,6 +37,27 @@ SOURCE_LABELS = {
     "official": "alerts.in.ua",
 }
 
+_SOURCE_URL_LABELS = {
+    settings.PUBLIC_ALERTS_URL: SOURCE_LABELS["ubilling"],
+    settings.JAAM_URL: SOURCE_LABELS["jaam"],
+    settings.TRYVOHA_URL: SOURCE_LABELS["tryvoha"],
+    settings.NEPTUN_URL: SOURCE_LABELS["neptun"],
+    settings.ALERTS_API_URL: SOURCE_LABELS["official"],
+}
+_source_last_success: dict[str, datetime] = {}
+
+
+def get_source_health() -> dict[str, datetime | None]:
+    sources = {
+        SOURCE_LABELS["ubilling"],
+        SOURCE_LABELS["jaam"],
+        SOURCE_LABELS["tryvoha"],
+        SOURCE_LABELS["neptun"],
+    }
+    if settings.use_official_api:
+        sources.add(SOURCE_LABELS["official"])
+    return {name: _source_last_success.get(name) for name in sorted(sources)}
+
 
 def _event(
     source: str,
@@ -41,11 +66,24 @@ def _event(
     details: str,
     episode: str,
     level: int = 1,
+    latitude: float | None = None,
+    longitude: float | None = None,
+    location_accuracy_meters: float | None = None,
 ) -> ThreatEvent | None:
     canonical = normalize_oblast(oblast)
     if canonical is None:
         return None
-    return ThreatEvent(source, canonical, level, title, details, episode)
+    return ThreatEvent(
+        source,
+        canonical,
+        level,
+        title,
+        details,
+        episode,
+        latitude,
+        longitude,
+        location_accuracy_meters,
+    )
 
 
 async def _get_json(session: ClientSession, url: str) -> dict | None:
@@ -55,7 +93,14 @@ async def _get_json(session: ClientSession, url: str) -> dict | None:
             if response.status != 200:
                 logger.warning("%s returned status %s", url, response.status)
                 return None
-            return await response.json()
+            data = await response.json()
+            if not isinstance(data, dict):
+                logger.warning("%s returned an unexpected JSON shape", url)
+                return None
+            source = _SOURCE_URL_LABELS.get(url)
+            if source:
+                _source_last_success[source] = datetime.now(timezone.utc)
+            return data
     except Exception:
         logger.exception("Failed to fetch %s", url)
         return None
@@ -158,6 +203,10 @@ async def fetch_official(session: ClientSession) -> list[ThreatEvent]:
                 logger.warning("alerts.in.ua returned status %s", response.status)
                 return []
             data = await response.json()
+            if not isinstance(data, dict):
+                logger.warning("alerts.in.ua returned an unexpected JSON shape")
+                return []
+            _source_last_success[SOURCE_LABELS["official"]] = datetime.now(timezone.utc)
     except Exception:
         logger.exception("Failed to fetch alerts.in.ua")
         return []
@@ -169,6 +218,7 @@ async def fetch_official(session: ClientSession) -> list[ThreatEvent]:
             "official", str(alert.get("location_title") or ""), "Повітряна тривога",
             str(alert.get("notes") or "Офіційне повідомлення"),
             f"official:{alert['id']}",
+            level=2,
         )
         if event:
             events.append(event)

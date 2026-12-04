@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: air
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-air}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD in .env}
       POSTGRES_DB: air
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -19,7 +19,7 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://air:${POSTGRES_PASSWORD:-air}@db:5432/air
+      DATABASE_URL: postgresql+asyncpg://air:${POSTGRES_PASSWORD:?Set a strong POSTGRES_PASSWORD in .env}@db:5432/air
       AUTO_CREATE_DB: "false"
     depends_on:
       db:

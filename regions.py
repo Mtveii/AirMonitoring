@@ -102,9 +102,12 @@ for _alias, _oblast in sorted(_ALIASES.items(), key=lambda item: -len(item[0])):
 
 
 def find_oblast_in_text(text: str) -> str | None:
-    """Find the first (longest) oblast/city mention in an operational message."""
+    """Return a region only when the text identifies exactly one distinct region."""
     normalized = text.replace("м.", "м. ")
+    matches: set[str] = set()
     for pattern, oblast in _PATTERNS:
         if pattern.search(normalized):
-            return oblast
-    return None
+            matches.add(oblast)
+    if len(matches) != 1:
+        return None
+    return matches.pop()
