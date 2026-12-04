@@ -4,8 +4,11 @@ import math
 import re
 from datetime import datetime, timedelta, timezone
 
-from aiogram import F, Router
-from aiogram.filters import Command
+from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery,
     ErrorEvent,
@@ -16,11 +19,12 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
 )
-from sqlalchemy import delete
+from sqlalchemy import delete, func, select
 
 import database as db
 from config import settings
-from database import AlertCooldown, User, as_utc, utcnow
+from database import AlertCooldown, SeenAlert, User, as_utc, utcnow
+from dispatcher import get_stats, send_admin_message
 from geo import reverse_geocode
 from levels import (
     ACTIVE_LEVELS,
@@ -49,7 +53,24 @@ BOT_COMMANDS = (
 )
 
 _OBLASTS_PER_PAGE = 8
+_ADMIN_USERS_PER_PAGE = 8
 _LEVEL_PATTERN = re.compile(r"^level_([1-5])$")
+_ADMIN_ID_PATTERN = re.compile(r"^[1-9]\d{0,18}$")
+_BOT_STARTED_AT = datetime.now(timezone.utc)
+
+
+class AdminStates(StatesGroup):
+    lookup_user_id = State()
+    broadcast_user_id = State()
+    broadcast_text = State()
+    broadcast_confirm = State()
+
+
+def _parse_telegram_id(value: str | None) -> int | None:
+    if value is None or not _ADMIN_ID_PATTERN.fullmatch(value.strip()):
+        return None
+    chat_id = int(value.strip())
+    return chat_id if chat_id <= 9_223_372_036_854_775_807 else None
 
 DISCLAIMER_TEXT = (
     "⚠️ <b>УВАГА ТА ДИСКЛЕЙМЕР</b>\n\n"
@@ -95,11 +116,92 @@ def get_settings_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🗺 Змінити область", callback_data="choose_region"),
                 InlineKeyboardButton(text="🎚 Змінити рівень", callback_data="choose_level"),
             ],
-            [InlineKeyboardButton(text="📍 Близькі сповіщення", callback_data="proximity_setup")],
             [InlineKeyboardButton(text="❓ Що означають рівні?", callback_data="help_info")],
-            [InlineKeyboardButton(text="🛑 Припинити розсилку", callback_data="stop_ask")],
+            [
+                InlineKeyboardButton(
+                    text="📍 Надіслати геолокацію",
+                    callback_data="request_location",
+                )
+            ],
         ]
     )
+
+
+def get_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📊 Стан системи",
+                    callback_data="admin:overview",
+                ),
+                InlineKeyboardButton(text="📡 Джерела", callback_data="admin:sources"),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👥 Підписники",
+                    callback_data="admin:users:0",
+                ),
+                InlineKeyboardButton(text="🔎 Пошук за ID", callback_data="admin:lookup"),
+            ],
+            [InlineKeyboardButton(text="📨 Повідомлення", callback_data="admin:broadcast")],
+        ]
+    )
+
+
+def get_admin_users_keyboard(
+    page: int,
+    users: list[tuple[int, str]],
+    has_next: bool,
+) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=label[:64],
+                callback_data=f"admin:user:{chat_id}",
+            )
+        ]
+        for chat_id, label in users
+    ]
+    navigation: list[InlineKeyboardButton] = []
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(text="⬅️", callback_data=f"admin:users:{page - 1}")
+        )
+    if has_next:
+        navigation.append(
+            InlineKeyboardButton(text="➡️", callback_data=f"admin:users:{page + 1}")
+        )
+    if navigation:
+        rows.append(navigation)
+    rows.append([InlineKeyboardButton(text="⬅️ Панель", callback_data="admin:overview")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _is_admin(user_id: int | None) -> bool:
+    return user_id is not None and user_id in settings.admin_user_ids
+
+
+async def _require_admin_message(message: Message) -> bool:
+    if not _is_admin(message.from_user.id if message.from_user else None) or (
+        message.chat.type != "private"
+    ):
+        await message.answer("⛔ Доступ заборонено.")
+        return False
+    return True
+
+
+async def _admin_callback_message(callback: CallbackQuery) -> Message | None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer("⛔ Доступ заборонено.", show_alert=True)
+        return None
+    message = await _editable(callback)
+    if message is None:
+        return None
+    if message.chat.type != "private":
+        await callback.answer("Адмін-панель доступна лише в особистому чаті.", show_alert=True)
+        return None
+    return message
 
 
 def get_levels_keyboard() -> InlineKeyboardMarkup:
@@ -176,6 +278,284 @@ def get_stop_keyboard() -> InlineKeyboardMarkup:
 async def _get_user(chat_id: int) -> User | None:
     async with db.async_session() as session:
         return await session.get(User, chat_id)
+
+
+def _format_age(seconds: int) -> str:
+    hours, remainder = divmod(max(0, seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours} г {minutes} хв"
+    if minutes:
+        return f"{minutes} хв {seconds} с"
+    return f"{seconds} с"
+
+
+async def _admin_overview_text() -> str:
+    async with db.async_session() as session:
+        await session.execute(select(1))
+        total_users = await session.scalar(select(func.count()).select_from(User)) or 0
+        active_users = await session.scalar(
+            select(func.count()).select_from(User).where(User.is_active.is_(True))
+        ) or 0
+        inactive_users = total_users - active_users
+        proximity_users = await session.scalar(
+            select(func.count())
+            .select_from(User)
+            .where(User.proximity_enabled.is_(True))
+        ) or 0
+        stored_points = await session.scalar(
+            select(func.count())
+            .select_from(User)
+            .where(User.latitude.is_not(None), User.longitude.is_not(None))
+        ) or 0
+        cooldown_count = await session.scalar(
+            select(func.count()).select_from(AlertCooldown)
+        ) or 0
+        seen_count = await session.scalar(
+            select(func.count()).select_from(SeenAlert)
+        ) or 0
+        level_rows = (
+            await session.execute(
+                select(User.alert_level, func.count())
+                .group_by(User.alert_level)
+                .order_by(User.alert_level)
+            )
+        ).all()
+        oblast_rows = (
+            await session.execute(
+                select(User.oblast, func.count())
+                .where(User.oblast.is_not(None))
+                .group_by(User.oblast)
+                .order_by(func.count().desc(), User.oblast)
+                .limit(8)
+            )
+        ).all()
+
+    now = datetime.now(timezone.utc)
+    uptime = _format_age(int((now - _BOT_STARTED_AT).total_seconds()))
+    mtproto_state, _ = get_mtproto_health()
+    delivery = get_stats()
+    levels_text = ", ".join(f"{level}: {count}" for level, count in level_rows) or "немає"
+    oblast_text = "\n".join(
+        f"• {html.escape(oblast)}: {count}" for oblast, count in oblast_rows
+    ) or "• немає даних"
+    return (
+        "🛠 <b>Адмін-панель AirMonitoring</b>\n\n"
+        "🖥 <b>Система</b>\n"
+        f"• Бот: працює; uptime процесу {uptime}\n"
+        "• База даних: з'єднання успішне\n"
+        f"• Період опитування API: {settings.API_POLL_INTERVAL} с\n"
+        f"• alerts.in.ua: {'увімкнено' if settings.use_official_api else 'вимкнено'}\n"
+        f"• MTProto: {html.escape(mtproto_state)}\n\n"
+        "👥 <b>Користувачі</b>\n"
+        f"• Усього: {total_users}; активних: {active_users}; неактивних: {inactive_users}\n"
+        f"• Рівні: {html.escape(levels_text)}\n"
+        f"• Згодились на близькі сповіщення: {proximity_users}; збережені точки: "
+        f"{stored_points}\n"
+        f"• Кількість за областями (топ-8):\n{oblast_text}\n\n"
+        "📨 <b>Доставка з моменту запуску</b>\n"
+        f"• Надіслано: {delivery['sent']}; заблокували бота: {delivery['blocked']}; "
+        f"помилок: {delivery['failed']}\n"
+        f"• Записів cooldown: {cooldown_count}; побачених подій: {seen_count}"
+    )
+
+
+def _source_status_text() -> str:
+    now = datetime.now(timezone.utc)
+    stale_after = max(60, settings.API_POLL_INTERVAL * 2)
+    lines = ["📡 <b>Джерела та працівники</b>"]
+    for source, last_success in get_source_health().items():
+        if last_success is None:
+            status = "ще не отримано"
+        else:
+            age = max(0, int((now - last_success).total_seconds()))
+            status = (
+                f"успішна відповідь {_format_age(age)} тому"
+                if age <= stale_after
+                else f"застаріло: {_format_age(age)} тому"
+            )
+        lines.append(f"• {html.escape(source)}: {status}")
+    mtproto_state, mtproto_last_connected = get_mtproto_health()
+    mtproto_status = mtproto_state
+    if mtproto_last_connected is not None:
+        age = max(0, int((now - as_utc(mtproto_last_connected)).total_seconds()))
+        mtproto_status = f"{mtproto_state}, підключався {_format_age(age)} тому"
+    lines.append(f"• Telegram-канали (MTProto): {html.escape(mtproto_status)}")
+    lines.extend(
+        [
+            "",
+            "Статус HTTP показує лише успішність відповіді, а не свіжість або точність даних.",
+            "Бот не надсилає повідомлень про відбій.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+async def _telegram_user_label(bot: Bot, chat_id: int) -> str:
+    try:
+        chat = await bot.get_chat(chat_id)
+    except TelegramAPIError as exc:
+        logger.warning("Could not retrieve Telegram profile for chat %s: %s", chat_id, exc)
+        return f"профіль недоступний ({type(exc).__name__})"
+    username = getattr(chat, "username", None)
+    return f"@{username}" if username else "username не задано"
+
+
+async def _admin_users_page(
+    bot: Bot,
+    page: int,
+) -> tuple[str, InlineKeyboardMarkup]:
+    page = max(0, page)
+    offset = page * _ADMIN_USERS_PER_PAGE
+    async with db.async_session() as session:
+        total = await session.scalar(select(func.count()).select_from(User)) or 0
+        result = await session.execute(
+            select(User.chat_id, User.oblast, User.alert_level, User.is_active)
+            .order_by(User.created_at.desc(), User.chat_id)
+            .offset(offset)
+            .limit(_ADMIN_USERS_PER_PAGE + 1)
+        )
+        records = result.all()
+
+    has_next = len(records) > _ADMIN_USERS_PER_PAGE
+    records = records[:_ADMIN_USERS_PER_PAGE]
+    button_users: list[tuple[int, str]] = []
+    lines = [f"👥 <b>Підписники</b> — {total}; сторінка {page + 1}"]
+    for chat_id, oblast, level, is_active in records:
+        username = await _telegram_user_label(bot, chat_id)
+        button_users.append((chat_id, f"{username} · {chat_id}"))
+        area = oblast or "область не задана"
+        status = "активний" if is_active else "вимкнений"
+        lines.append(
+            f"• {html.escape(username)} — <code>{chat_id}</code>; "
+            f"{html.escape(area)}; рівень {level}; {status}"
+        )
+    if not records:
+        lines.append("Підписників поки немає.")
+    return (
+        "\n".join(lines),
+        get_admin_users_keyboard(page, button_users, has_next),
+    )
+
+
+async def _admin_user_detail(
+    bot: Bot,
+    chat_id: int,
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    async with db.async_session() as session:
+        user = await session.get(User, chat_id)
+        if user is None:
+            return None
+        cooldowns = await session.scalar(
+            select(func.count())
+            .select_from(AlertCooldown)
+            .where(AlertCooldown.chat_id == chat_id)
+        ) or 0
+        oblast = user.oblast
+        hromada = user.hromada
+        level = user.alert_level
+        is_active = user.is_active
+        proximity_enabled = user.proximity_enabled
+        has_point = user.latitude is not None and user.longitude is not None
+        location_updated_at = user.location_updated_at
+        created_at = user.created_at
+    username = await _telegram_user_label(bot, chat_id)
+    updated = (
+        as_utc(location_updated_at).strftime("%Y-%m-%d %H:%M UTC")
+        if location_updated_at is not None
+        else "немає"
+    )
+    created = created_at.strftime("%Y-%m-%d %H:%M UTC")
+    text = (
+        "👤 <b>Користувач</b>\n\n"
+        f"• Telegram: {html.escape(username)}\n"
+        f"• ID: <code>{chat_id}</code>\n"
+        f"• Статус: {'активний' if is_active else 'вимкнений'}\n"
+        f"• Область/громада: {html.escape(oblast or 'не задана')} / "
+        f"{html.escape(hromada or 'не задана')}\n"
+        f"• Рівень сповіщень: {level}\n"
+        f"• Згода на близькі сповіщення: {'так' if proximity_enabled else 'ні'}\n"
+        f"• Точку збережено: {'так' if has_point else 'ні'} "
+        f"(останнє оновлення: {updated})\n"
+        f"• Створено: {created}\n"
+        f"• Записів cooldown: {cooldowns}"
+    )
+    toggle_label = "⏸ Вимкнути підписку" if is_active else "▶️ Увімкнути підписку"
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=toggle_label,
+                    callback_data=f"admin:toggle:{chat_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📨 Написати користувачу",
+                    callback_data=f"admin:message:{chat_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗑 Видалити користувача",
+                    callback_data=f"admin:delete:{chat_id}",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ До підписників", callback_data="admin:users:0")],
+        ]
+    )
+    return text, keyboard
+
+
+def _admin_broadcast_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📢 Усім активним",
+                    callback_data="admin:broadcast:all",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="👤 Одному за ID",
+                    callback_data="admin:broadcast:user",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Панель", callback_data="admin:overview")],
+        ]
+    )
+
+
+def _admin_cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Скасувати", callback_data="admin:cancel")]
+        ]
+    )
+
+
+def _admin_broadcast_confirm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Підтвердити розсилку",
+                    callback_data="admin:send-confirm",
+                ),
+                InlineKeyboardButton(text="❌ Скасувати", callback_data="admin:cancel"),
+            ]
+        ]
+    )
+
+
+def _admin_message_text(content: str) -> str:
+    return (
+        "📢 <b>Повідомлення від адміністрації AirMonitoring</b>\n\n"
+        f"{html.escape(content)}\n\n"
+        "<i>Це повідомлення адміністрації, а не сповіщення про загрозу. "
+        "Для безпеки користуйтеся офіційним застосунком «Повітряна тривога».</i>"
+    )
 
 
 async def _save_region(
@@ -402,35 +782,199 @@ async def cmd_help(message: Message) -> None:
 
 @router.message(Command("status"))
 async def cmd_status(message: Message) -> None:
-    now = datetime.now(timezone.utc)
-    stale_after = max(60, settings.API_POLL_INTERVAL * 2)
-    lines = ["🛰️ <b>Стан джерел даних</b>"]
-    for source, last_success in get_source_health().items():
-        if last_success is None:
-            status = "ще не отримано"
-        else:
-            age = max(0, int((now - last_success).total_seconds()))
-            status = (
-                f"відповідь отримано {age} с тому"
-                if age <= stale_after
-                else f"застаріло: остання відповідь {age} с тому"
-            )
-        lines.append(f"• {html.escape(source)}: {status}")
-    mtproto_state, mtproto_last_connected = get_mtproto_health()
-    mtproto_status = mtproto_state
-    if mtproto_last_connected is not None:
-        connected_at = mtproto_last_connected.strftime("%Y-%m-%d %H:%M UTC")
-        mtproto_status = f"{mtproto_state}, останнє підключення {connected_at}"
-    lines.append(f"• Telegram-канали: {html.escape(mtproto_status)}")
-    lines.extend(
-        [
-            "",
-            "Це лише стан HTTP-відповідей, а не підтвердження точності чи актуальності даних.",
-            "Бот не надсилає повідомлень про відбій.",
-            "Для критичних сповіщень використовуйте офіційний застосунок.",
-        ]
+    if not await _require_admin_message(message):
+        return
+    await message.answer(_source_status_text(), parse_mode="HTML")
+
+
+@router.message(Command("admin"))
+async def cmd_admin(message: Message) -> None:
+    if not await _require_admin_message(message):
+        return
+    await message.answer(
+        await _admin_overview_text(),
+        parse_mode="HTML",
+        reply_markup=get_admin_keyboard(),
     )
-    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("admin:"))
+async def handle_admin_callback(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    message = await _admin_callback_message(callback)
+    if message is None:
+        return
+
+    data = callback.data or ""
+    parts = data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+
+    if action == "overview":
+        await message.edit_text(
+            await _admin_overview_text(),
+            parse_mode="HTML",
+            reply_markup=get_admin_keyboard(),
+        )
+    elif action == "sources":
+        await message.edit_text(
+            _source_status_text(),
+            parse_mode="HTML",
+            reply_markup=get_admin_keyboard(),
+        )
+    elif action == "users" and len(parts) == 3 and parts[2].isdecimal():
+        text, keyboard = await _admin_users_page(bot, int(parts[2]))
+        await message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+    elif action == "user" and len(parts) == 3 and _ADMIN_ID_PATTERN.fullmatch(parts[2]):
+        detail = await _admin_user_detail(bot, int(parts[2]))
+        if detail is None:
+            await message.edit_text("Користувача не знайдено.", reply_markup=get_admin_keyboard())
+        else:
+            text, keyboard = detail
+            await message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+    elif action == "lookup":
+        await state.set_state(AdminStates.lookup_user_id)
+        await message.answer(
+            "Надішліть числовий Telegram ID користувача.",
+            reply_markup=_admin_cancel_keyboard(),
+        )
+    elif action == "toggle" and len(parts) == 3 and _ADMIN_ID_PATTERN.fullmatch(parts[2]):
+        chat_id = int(parts[2])
+        async with db.async_session() as session, session.begin():
+            user = await session.get(User, chat_id)
+            if user is not None:
+                user.is_active = not user.is_active
+        detail = await _admin_user_detail(bot, chat_id)
+        if detail is None:
+            await message.edit_text("Користувача не знайдено.", reply_markup=get_admin_keyboard())
+        else:
+            text, keyboard = detail
+            await message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+    elif action == "delete" and len(parts) == 3 and _ADMIN_ID_PATTERN.fullmatch(parts[2]):
+        chat_id = int(parts[2])
+        await message.edit_text(
+            f"Видалити користувача <code>{chat_id}</code> та його cooldown-записи? "
+            "Цю дію не можна скасувати.",
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="✅ Так, видалити",
+                            callback_data=f"admin:delete-confirm:{chat_id}",
+                        ),
+                        InlineKeyboardButton(
+                            text="❌ Скасувати",
+                            callback_data=f"admin:user:{chat_id}",
+                        ),
+                    ]
+                ]
+            ),
+        )
+    elif action == "delete-confirm" and len(parts) == 3 and _ADMIN_ID_PATTERN.fullmatch(parts[2]):
+        chat_id = int(parts[2])
+        async with db.async_session() as session, session.begin():
+            await session.execute(delete(User).where(User.chat_id == chat_id))
+            await session.execute(delete(AlertCooldown).where(AlertCooldown.chat_id == chat_id))
+        await message.edit_text(
+            f"Користувача <code>{chat_id}</code> і його дані видалено.",
+            parse_mode="HTML",
+            reply_markup=get_admin_keyboard(),
+        )
+    elif action == "broadcast":
+        if len(parts) == 2:
+            await message.edit_text(
+                "📨 <b>Повідомлення від адміністрації</b>\n"
+                "Кожне повідомлення буде чітко позначене як адміністративне, "
+                "а не як сигнал загрози.",
+                parse_mode="HTML",
+                reply_markup=_admin_broadcast_keyboard(),
+            )
+        elif parts[2] == "all":
+            async with db.async_session() as session:
+                count = await session.scalar(
+                    select(func.count())
+                    .select_from(User)
+                    .where(User.is_active.is_(True))
+                ) or 0
+            await state.update_data(target_type="all", target_chat_id=None)
+            await state.set_state(AdminStates.broadcast_text)
+            await message.answer(
+                f"Введіть текст для {count} активних підписників. "
+                "Перед відправкою буде показано попередній перегляд і підтвердження.",
+                reply_markup=_admin_cancel_keyboard(),
+            )
+        elif parts[2] == "user":
+            await state.set_state(AdminStates.broadcast_user_id)
+            await message.answer(
+                "Введіть Telegram ID одержувача.",
+                reply_markup=_admin_cancel_keyboard(),
+            )
+    elif action == "message" and len(parts) == 3 and _ADMIN_ID_PATTERN.fullmatch(parts[2]):
+        chat_id = int(parts[2])
+        user = await _get_user(chat_id)
+        if user is None:
+            await callback.answer("Користувача не знайдено.", show_alert=True)
+            return
+        await state.update_data(target_type="user", target_chat_id=chat_id)
+        await state.set_state(AdminStates.broadcast_text)
+        await message.answer(
+            f"Введіть текст повідомлення для користувача <code>{chat_id}</code>.",
+            parse_mode="HTML",
+            reply_markup=_admin_cancel_keyboard(),
+        )
+    elif action == "send-confirm":
+        if await state.get_state() != AdminStates.broadcast_confirm.state:
+            await callback.answer("Чернетка вже завершена або застаріла.", show_alert=True)
+            return
+        draft_data = await state.get_data()
+        content = draft_data.get("content")
+        target_type = draft_data.get("target_type")
+        target_chat_id = draft_data.get("target_chat_id")
+        if not isinstance(content, str) or target_type not in {"all", "user"}:
+            await state.clear()
+            await callback.answer("Чернетка некоректна.", show_alert=True)
+            return
+        if target_type == "all":
+            async with db.async_session() as session:
+                result = await session.execute(
+                    select(User.chat_id).where(User.is_active.is_(True))
+                )
+                recipients = list(result.scalars())
+        elif isinstance(target_chat_id, int):
+            user = await _get_user(target_chat_id)
+            recipients = [target_chat_id] if user is not None else []
+        else:
+            recipients = []
+        await callback.answer("Розсилку запущено")
+        if not recipients:
+            await state.clear()
+            await message.edit_text(
+                "Немає одержувачів для цієї розсилки.",
+                reply_markup=get_admin_keyboard(),
+            )
+            return
+        await message.edit_text(
+            f"⏳ Надсилаю адміністративне повідомлення {len(recipients)} одержувачам…"
+        )
+        sent, failed = await send_admin_message(bot, recipients, _admin_message_text(content))
+        await state.clear()
+        await message.edit_text(
+            f"✅ Розсилку завершено.\n• Одержувачів: {len(recipients)}\n"
+            f"• Доставлено: {sent}\n• Не доставлено: {failed}",
+            reply_markup=get_admin_keyboard(),
+        )
+        return
+    elif action == "cancel":
+        await state.clear()
+        await message.edit_text(
+            await _admin_overview_text(),
+            parse_mode="HTML",
+            reply_markup=get_admin_keyboard(),
+        )
+    else:
+        await callback.answer("Невідома команда адмін-панелі.", show_alert=True)
+        return
+
+    await callback.answer()
 
 
 @router.message(Command("region"))
@@ -490,7 +1034,7 @@ async def handle_location(message: Message) -> None:
     )
 
 
-@router.message(F.text & ~F.text.startswith("/"))
+@router.message(StateFilter(None), F.text & ~F.text.startswith("/"))
 async def handle_text_region(message: Message) -> None:
     oblast = normalize_oblast(message.text)
     if oblast is None:
@@ -524,6 +1068,19 @@ async def cb_open_settings(callback: CallbackQuery) -> None:
             parse_mode="HTML",
             reply_markup=get_settings_keyboard(),
         )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "request_location")
+async def cb_request_location(callback: CallbackQuery) -> None:
+    message = await _editable(callback)
+    if message is None:
+        return
+    await message.answer(
+        "Натисніть кнопку нижче, щоб поділитися геолокацією. "
+        "Для близьких сповіщень точка збережеться лише за вашою окремою згодою.",
+        reply_markup=get_main_keyboard(),
+    )
     await callback.answer()
 
 
@@ -767,6 +1324,116 @@ async def cmd_stop(message: Message) -> None:
     await message.answer(
         "🛑 Видалити всі налаштування і припинити розсилку? Цю дію не можна скасувати.",
         reply_markup=get_stop_keyboard(),
+    )
+
+
+@router.message(
+    Command("cancel"),
+    StateFilter(
+        AdminStates.lookup_user_id,
+        AdminStates.broadcast_user_id,
+        AdminStates.broadcast_text,
+        AdminStates.broadcast_confirm,
+    ),
+)
+async def admin_cancel_input(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    if await _require_admin_message(message):
+        await message.answer("Дію скасовано.", reply_markup=get_admin_keyboard())
+
+
+@router.message(AdminStates.lookup_user_id, F.text)
+async def admin_lookup_input(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not await _require_admin_message(message):
+        await state.clear()
+        return
+    chat_id = _parse_telegram_id(message.text)
+    if chat_id is None:
+        await message.answer("Надішліть коректний числовий Telegram ID або /cancel.")
+        return
+    await state.clear()
+    detail = await _admin_user_detail(bot, chat_id)
+    if detail is None:
+        await message.answer(
+            "Користувача з таким ID не знайдено.",
+            reply_markup=get_admin_keyboard(),
+        )
+        return
+    text, keyboard = detail
+    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+@router.message(AdminStates.broadcast_user_id, F.text)
+async def admin_broadcast_user_input(
+    message: Message,
+    state: FSMContext,
+) -> None:
+    if not await _require_admin_message(message):
+        await state.clear()
+        return
+    chat_id = _parse_telegram_id(message.text)
+    if chat_id is None:
+        await message.answer("Надішліть коректний числовий Telegram ID або /cancel.")
+        return
+    user = await _get_user(chat_id)
+    if user is None:
+        await message.answer("Користувача з таким ID не знайдено. Введіть інший ID або /cancel.")
+        return
+    await state.update_data(target_type="user", target_chat_id=chat_id)
+    await state.set_state(AdminStates.broadcast_text)
+    await message.answer(
+        f"Введіть текст повідомлення для користувача <code>{chat_id}</code>.",
+        parse_mode="HTML",
+        reply_markup=_admin_cancel_keyboard(),
+    )
+
+
+@router.message(AdminStates.broadcast_text, F.text)
+async def admin_broadcast_text_input(message: Message, state: FSMContext) -> None:
+    if not await _require_admin_message(message):
+        await state.clear()
+        return
+    content = (message.text or "").strip()
+    if not content:
+        await message.answer("Текст порожній. Введіть повідомлення або /cancel.")
+        return
+    if len(content) > 3000:
+        await message.answer("Максимальна довжина повідомлення — 3000 символів. Скоротіть текст.")
+        return
+
+    data = await state.get_data()
+    target_type = data.get("target_type")
+    chat_id = data.get("target_chat_id")
+    if target_type == "all":
+        async with db.async_session() as session:
+            recipient_count = await session.scalar(
+                select(func.count()).select_from(User).where(User.is_active.is_(True))
+            ) or 0
+        target_label = f"усім активним користувачам ({recipient_count})"
+    elif target_type == "user" and isinstance(chat_id, int):
+        user = await _get_user(chat_id)
+        if user is None:
+            await state.clear()
+            await message.answer(
+                "Одержувача більше не знайдено.",
+                reply_markup=get_admin_keyboard(),
+            )
+            return
+        recipient_count = 1
+        target_label = f"користувачу {chat_id}"
+    else:
+        await state.clear()
+        await message.answer("Некоректна ціль розсилки.", reply_markup=get_admin_keyboard())
+        return
+
+    await state.update_data(content=content)
+    await state.set_state(AdminStates.broadcast_confirm)
+    await message.answer(
+        f"👁 <b>Попередній перегляд</b>\nОдержувач: {target_label}\n"
+        f"Кількість: {recipient_count}\n\n{_admin_message_text(content)}\n\n"
+        "Підтвердити відправку?",
+        parse_mode="HTML",
+        reply_markup=_admin_broadcast_confirm_keyboard(),
     )
 
 

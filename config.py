@@ -1,6 +1,6 @@
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +14,7 @@ class Settings(BaseSettings):
 
     BOT_TOKEN: str
     DATABASE_URL: str
+    ADMIN_USER_IDS: str = ""
     ALERTS_API_TOKEN: str | None = None
     PUBLIC_ALERTS_URL: str = "https://ubilling.net.ua/aerialalerts/"
     JAAM_URL: str = "https://jaam.net.ua/alerts_statuses_v3.json"
@@ -34,6 +35,31 @@ class Settings(BaseSettings):
     ALERT_TEXT_DEDUP_SECONDS: int = Field(default=900, ge=0)
     SEEN_ALERT_TTL_DAYS: int = Field(default=7, gt=0)
     NOMINATIM_USER_AGENT: str = "AirMonitoringTrackerBot/1.0 (contact: @air_monitoring_support)"
+
+    @field_validator("ADMIN_USER_IDS")
+    @classmethod
+    def validate_admin_user_ids(cls, value: str) -> str:
+        for item in value.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if (
+                not item.isdecimal()
+                or int(item) <= 0
+                or int(item) > 9_223_372_036_854_775_807
+            ):
+                raise ValueError(
+                    "ADMIN_USER_IDS must be comma-separated positive Telegram user IDs"
+                )
+        return value
+
+    @property
+    def admin_user_ids(self) -> tuple[int, ...]:
+        return tuple(
+            int(item.strip())
+            for item in self.ADMIN_USER_IDS.split(",")
+            if item.strip()
+        )
 
     @property
     def monitored_channels(self) -> tuple[str, ...]:

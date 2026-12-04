@@ -4,6 +4,7 @@ import html
 import logging
 import math
 from collections import defaultdict
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 
 from aiogram import Bot
@@ -79,6 +80,17 @@ async def _send_one(bot: Bot, chat_id: int, text: str) -> bool:
                 break
     _stats["failed"] += 1
     return False
+
+
+async def send_admin_message(bot: Bot, chat_ids: Iterable[int], text: str) -> tuple[int, int]:
+    sent = 0
+    failed = 0
+    for chat_id in chat_ids:
+        if await _send_one(bot, chat_id, text):
+            sent += 1
+        else:
+            failed += 1
+    return sent, failed
 
 
 async def send_alert_to_users(

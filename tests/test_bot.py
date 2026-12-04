@@ -1,13 +1,23 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import bot as bot_module
 from database import User, as_utc
 
 
 class FakeMessage:
-    def __init__(self, chat_id: int, location: object = None, text: str | None = None) -> None:
-        self.chat = SimpleNamespace(id=chat_id)
+    def __init__(
+        self,
+        chat_id: int,
+        location: object = None,
+        text: str | None = None,
+        *,
+        user_id: int | None = None,
+        chat_type: str = "private",
+    ) -> None:
+        self.chat = SimpleNamespace(id=chat_id, type=chat_type)
+        self.from_user = SimpleNamespace(id=user_id if user_id is not None else chat_id)
         self.location = location
         self.text = text
         self.answers: list[tuple[str, dict]] = []
@@ -24,6 +34,7 @@ class FakeCallback:
     def __init__(self, data: str, message: FakeMessage) -> None:
         self.data = data
         self.message = message
+        self.from_user = message.from_user
         self.answered: list[tuple[object, dict]] = []
 
     async def answer(self, text: object = None, **kwargs: object) -> None:
@@ -170,13 +181,101 @@ async def test_proximity_enable_requires_consent_and_no_point_is_stored(
 
 
 async def test_status_command_marks_sources_without_successful_response(monkeypatch) -> None:
+    monkeypatch.setattr(bot_module.settings, "ADMIN_USER_IDS", "52")
     monkeypatch.setattr(bot_module, "get_source_health", lambda: {"Ubilling": None})
     message = FakeMessage(52)
 
     await bot_module.cmd_status(message)
 
     assert "Ubilling: ще не отримано" in message.answers[0][0]
-    assert "не підтвердження точності" in message.answers[0][0]
+    assert "не свіжість або точність даних" in message.answers[0][0]
+
+
+async def test_status_command_rejects_non_admin(monkeypatch) -> None:
+    monkeypatch.setattr(bot_module.settings, "ADMIN_USER_IDS", "5149883442")
+    message = FakeMessage(52)
+
+    await bot_module.cmd_status(message)
+
+    assert message.answers == [("⛔ Доступ заборонено.", {})]
+
+
+async def test_admin_commands_require_private_chat(monkeypatch) -> None:
+    monkeypatch.setattr(bot_module.settings, "ADMIN_USER_IDS", "5149883442")
+    message = FakeMessage(5149883442, chat_type="group")
+
+    await bot_module.cmd_status(message)
+
+    assert message.answers == [("⛔ Доступ заборонено.", {})]
+
+
+async def test_admin_broadcast_is_labeled_and_html_escaped() -> None:
+    text = bot_module._admin_message_text("<b>небезпека</b>")
+
+    assert "<b>небезпека</b>" not in text
+    assert "&lt;b&gt;небезпека&lt;/b&gt;" in text
+    assert "Повідомлення від адміністрації" in text
+    assert "а не сповіщення про загрозу" in text
+
+
+async def test_admin_user_list_includes_telegram_usernames(with_db) -> None:
+    async with with_db() as session, session.begin():
+        session.add_all(
+            [
+                User(chat_id=801, oblast="Київська область"),
+                User(chat_id=802, oblast="Одеська область"),
+            ]
+        )
+    fake_bot = SimpleNamespace(
+        get_chat=AsyncMock(side_effect=lambda chat_id: SimpleNamespace(username=f"user{chat_id}"))
+    )
+
+    text, keyboard = await bot_module._admin_users_page(fake_bot, 0)
+
+    assert "@user801" in text
+    assert "@user802" in text
+    assert any("user801" in button.text for row in keyboard.inline_keyboard for button in row)
+
+
+async def test_admin_toggle_changes_only_selected_user(with_db, monkeypatch) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    monkeypatch.setattr(bot_module.settings, "ADMIN_USER_IDS", "5149883442")
+    async with with_db() as session, session.begin():
+        session.add(User(chat_id=803, oblast="Київська область", is_active=True))
+    fake_bot = SimpleNamespace(
+        get_chat=AsyncMock(return_value=SimpleNamespace(username="sample_user"))
+    )
+    callback = FakeCallback("admin:toggle:803", FakeMessage(5149883442))
+
+    await bot_module.handle_admin_callback(callback, AsyncMock(), fake_bot)
+
+    async with with_db() as session:
+        user = await session.get(User, 803)
+        assert user.is_active is False
+    assert "вимкнений" in callback.message.edits[0][0]
+
+
+async def test_admin_delete_requires_confirmation(with_db, monkeypatch) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    monkeypatch.setattr(bot_module.settings, "ADMIN_USER_IDS", "5149883442")
+    async with with_db() as session, session.begin():
+        session.add(User(chat_id=804, oblast="Київська область"))
+    fake_bot = SimpleNamespace()
+    message = FakeMessage(5149883442)
+    callback = FakeCallback("admin:delete:804", message)
+
+    await bot_module.handle_admin_callback(callback, AsyncMock(), fake_bot)
+
+    async with with_db() as session:
+        assert await session.get(User, 804) is not None
+    assert "Цю дію не можна скасувати" in message.edits[0][0]
+    confirm_data = message.edits[0][1]["reply_markup"].inline_keyboard[0][0].callback_data
+    confirm_callback = FakeCallback(confirm_data, message)
+
+    await bot_module.handle_admin_callback(confirm_callback, AsyncMock(), fake_bot)
+
+    async with with_db() as session:
+        assert await session.get(User, 804) is None
 
 
 async def test_legacy_level_settings_show_migration_warning() -> None:
@@ -198,7 +297,27 @@ async def test_settings_shows_current_values(with_db, monkeypatch) -> None:
 
     assert "Київська область" in message.answers[0][0]
     markup = message.answers[0][1]["reply_markup"]
-    assert any(button.callback_data == "stop_ask" for button in markup.inline_keyboard[3])
+    buttons = [
+        button
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+    assert any(button.callback_data == "request_location" for button in buttons)
+    assert all(button.callback_data != "stop_ask" for button in buttons)
+    assert all(button.callback_data != "proximity_setup" for button in buttons)
+
+
+async def test_request_location_shows_location_keyboard(monkeypatch) -> None:
+    monkeypatch.setattr(bot_module, "Message", FakeMessage)
+    message = FakeMessage(75)
+    callback = FakeCallback("request_location", message)
+
+    await bot_module.cb_request_location(callback)
+
+    assert "лише за вашою окремою згодою" in message.answers[0][0]
+    keyboard = message.answers[0][1]["reply_markup"].keyboard
+    assert keyboard[0][0].request_location is True
+    assert callback.answered
 
 
 async def test_stop_requires_confirmation(with_db, monkeypatch) -> None:
